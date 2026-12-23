@@ -3,6 +3,7 @@
 use Illuminate\Support\Facades\Http;
 use Laravel\Ai\Exceptions\StreamErrorException;
 use Laravel\Ai\Responses\Data\FinishReason;
+use Laravel\Ai\Responses\Data\TextUsage;
 use Laravel\Ai\Streaming\Events\Citation as CitationEvent;
 use Laravel\Ai\Streaming\Events\Error;
 use Laravel\Ai\Streaming\Events\ProviderToolEvent;
@@ -308,12 +309,10 @@ test('streaming captures usage', function (): void {
         ->and($streamEnd->usage->reasoningTokens)->toBe(3);
 });
 
-test('streaming error event stops stream', function (): void {
+test('streaming error event stops stream', function (array $event): void {
     Http::fake([
         '*' => Http::response(
-            body: $this->ssePayload([
-                ['type' => 'error', 'error' => ['code' => 'server_error', 'message' => 'Internal server error']],
-            ]),
+            body: $this->ssePayload([$event]),
             status: 200,
             headers: ['Content-Type' => 'text/event-stream'],
         ),
@@ -329,8 +328,64 @@ test('streaming error event stops stream', function (): void {
 
     expect($error)->toBeInstanceOf(Error::class)
         ->and($error->type)->toBe('server_error')
-        ->and($error->message)->toBe('Internal server error');
+        ->and($error->message)->toBe('Internal server error')
+        ->and($error->usage)->toBeNull();
+})->with([
+    'error event' => [['type' => 'error', 'code' => 'server_error', 'message' => 'Internal server error']],
+    'nested error event' => [['type' => 'error', 'error' => ['code' => 'server_error', 'message' => 'Internal server error']]],
+    'failed response' => [['type' => 'response.failed', 'response' => ['id' => 'resp_123', 'status' => 'failed', 'error' => ['code' => 'server_error', 'message' => 'Internal server error']]]],
+]);
+
+test('streaming failed response keeps its usage', function (): void {
+    Http::fake([
+        '*' => Http::response(
+            body: $this->ssePayload([
+                ['type' => 'response.created', 'response' => ['id' => 'resp_123', 'model' => 'grok-4-1-fast-reasoning']],
+                ['type' => 'response.output_text.delta', 'delta' => 'Partial'],
+                ['type' => 'response.failed', 'response' => ['id' => 'resp_123', 'status' => 'failed', 'error' => ['code' => 'server_error', 'message' => 'Internal server error'], 'usage' => ['input_tokens' => 42, 'output_tokens' => 7, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens_details' => ['reasoning_tokens' => 0]]]],
+            ]),
+            status: 200,
+            headers: ['Content-Type' => 'text/event-stream'],
+        ),
+    ]);
+
+    $error = null;
+
+    try {
+        $this->collectStreamEvents();
+    } catch (StreamErrorException $streamErrorException) {
+        $error = $streamErrorException->error;
+    }
+
+    expect($error->usage)->toEqual(new TextUsage(42, 7, 0, null, 0));
 });
+
+test('streaming incomplete response keeps its text and usage and skips tool calls', function (string $reason): void {
+    Http::fake([
+        '*' => Http::response(
+            body: $this->ssePayload([
+                ['type' => 'response.created', 'response' => ['id' => 'resp_123', 'model' => 'grok-4-1-fast-reasoning']],
+                ['type' => 'response.output_text.delta', 'delta' => 'Partial'],
+                ['type' => 'response.output_item.added', 'output_index' => 1, 'item' => ['type' => 'function_call', 'id' => 'fc_1', 'call_id' => 'call_1', 'name' => 'FixedNumberGenerator']],
+                ['type' => 'response.function_call_arguments.done', 'item_id' => 'fc_1', 'arguments' => '{}'],
+                ['type' => 'response.incomplete', 'response' => ['id' => 'resp_123', 'status' => 'incomplete', 'incomplete_details' => ['reason' => $reason], 'output' => [['type' => 'function_call', 'status' => 'completed', 'id' => 'fc_1', 'call_id' => 'call_1', 'name' => 'FixedNumberGenerator', 'arguments' => '{}']], 'usage' => ['input_tokens' => 42, 'output_tokens' => 128, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens_details' => ['reasoning_tokens' => 0]]]],
+            ]),
+            status: 200,
+            headers: ['Content-Type' => 'text/event-stream'],
+        ),
+    ]);
+
+    $events = $this->collectStreamEvents(agent: new ProviderOptionsWithToolsAgent);
+
+    $streamEnd = array_values(array_filter($events, fn ($e): bool => $e instanceof StreamEnd))[0];
+
+    expect($streamEnd->reason)->toBe(FinishReason::Length->value)
+        ->and($streamEnd->steps->last()->text)->toBe('Partial')
+        ->and($streamEnd->usage->inputTokens)->toBe(42)
+        ->and($streamEnd->usage->outputTokens)->toBe(128);
+
+    Http::assertSentCount(1);
+})->with(['max_output_tokens', 'max_prompt_tokens', 'max_time_limit']);
 
 test('streaming finish reason maps correctly', function (string $status, string $type, $expected): void {
     Http::fake([

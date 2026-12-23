@@ -151,6 +151,10 @@ trait ParsesTextResponses
      */
     protected function extractFinishReason(array $data): FinishReason
     {
+        if (($data['status'] ?? '') === 'incomplete') {
+            return FinishReason::Length;
+        }
+
         $lastOutput = (new Collection($data['output'] ?? []))
             ->reject(fn (array $item): bool => ($item['type'] ?? '') === 'reasoning')
             ->last() ?? [];
